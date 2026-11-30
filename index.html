@@ -1000,9 +1000,23 @@ function swoosh(d, v, f0, f1) {
     const src = actx.createBufferSource(), bp = actx.createBiquadFilter(), g = actx.createGain(), t = actx.currentTime;
     src.buffer = noiseBuf; bp.type = 'bandpass'; bp.Q.value = 0.9;
     bp.frequency.setValueAtTime(f0 || 3200, t); bp.frequency.exponentialRampToValueAtTime(f1 || 700, t + d);
-    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(v || 0.12, t + d * 0.25); g.gain.exponentialRampToValueAtTime(0.0001, t + d);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(v || 0.12, t + Math.min(0.012, d * 0.2)); g.gain.exponentialRampToValueAtTime(0.0001, t + d);
     src.connect(bp); bp.connect(g); g.connect(actx.destination); src.start(t); src.stop(t + d + 0.02);
   } catch (e) {}
+}
+
+// punchy deal sound: a fast bright "fft" as the card leaves the deck, then a crisp snap as it lands (~0.45 s later)
+function cardFlick() {
+  if (!prefs.sound) return;
+  swoosh(0.14, 0.34, 7500, 1500);                       // quick, bright swish
+  setTimeout(() => {                                     // card lands on the felt
+    try {
+      const t = actx.currentTime, src = actx.createBufferSource(), hp = actx.createBiquadFilter(), g = actx.createGain();
+      src.buffer = noiseBuf; hp.type = 'highpass'; hp.frequency.value = 2200;
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.22, t + 0.003); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.035);
+      src.connect(hp); hp.connect(g); g.connect(actx.destination); src.start(t); src.stop(t + 0.05);
+    } catch (e) {}
+  }, 430);
 }
 
 // ---------- ui helpers ----------
@@ -1814,7 +1828,7 @@ function runDealAnim(T0, H) {
         const c = document.createElement('div'); c.className = 'card back flyc'; fly.appendChild(c);
         const p = seatPos((i - base + n) % n, n);
         requestAnimationFrame(() => requestAnimationFrame(() => { c.style.left = (p.x + (r ? 3 : -3)) + '%'; c.style.top = (p.y - 7) + '%'; c.style.transform = `translate(-50%,-50%) rotate(${r ? 8 : -8}deg) scale(.8)`; }));
-        swoosh(0.22, 0.12);
+        cardFlick();
       }, k++ * dealIv(order.length));
     }
   }, SHUFFLE_MS);
