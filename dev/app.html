@@ -592,6 +592,21 @@ function beep(f, d, v) {
   } catch (e) {}
 }
 
+// soft card "swoosh": a short burst of filtered noise sweeping down, like a card sliding across felt
+let noiseBuf = null;
+function swoosh(d, v, f0, f1) {
+  if (!prefs.sound) return;
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    if (!noiseBuf) { noiseBuf = actx.createBuffer(1, actx.sampleRate * 0.5, actx.sampleRate); const ch = noiseBuf.getChannelData(0); for (let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1; }
+    const src = actx.createBufferSource(), bp = actx.createBiquadFilter(), g = actx.createGain(), t = actx.currentTime;
+    src.buffer = noiseBuf; bp.type = 'bandpass'; bp.Q.value = 0.9;
+    bp.frequency.setValueAtTime(f0 || 3200, t); bp.frequency.exponentialRampToValueAtTime(f1 || 700, t + d);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(v || 0.12, t + d * 0.25); g.gain.exponentialRampToValueAtTime(0.0001, t + d);
+    src.connect(bp); bp.connect(g); g.connect(actx.destination); src.start(t); src.stop(t + d + 0.02);
+  } catch (e) {}
+}
+
 // ---------- ui helpers ----------
 function show(id) { for (const s of ['home', 'setup', 'lobby', 'game']) $('#scr-' + s).classList.toggle('hidden', s !== id); }
 let toastT = 0;
@@ -815,7 +830,10 @@ function hostPeers(ch) {
 function hostKick(id) { if (T.status !== 'lobby') return; if (!id.startsWith('bot-')) kicked.add(id); T.seats = T.seats.filter(s => s.id !== id); publish(); }
 
 // ---------- player stats (host tracks, published in state) ----------
-// T.stats[id] = [hands, vpip, pfr, won, showdowns, showdownsWon, biggestPot, allins]
+// T.stats[id] = [hands, vpip, pfr, won, showdowns, showdownsWon, biggestPot, allins,
+//   3bets, postflopAggressive, postflopCalls, facedPostflopBet, foldedToPostflopBet, strongAtShowdown, caughtBluffing, 3betChances]
+const ST_LEN = 16;
+function stRow(id) { const r = T.stats[id] = T.stats[id] || []; while (r.length < ST_LEN) r.push(0); return r; }
 let hf = {}, hfN = 0;
 // ---- rebuys / add-on (host side) ----
 function hostNextHand(lvUp) {
@@ -917,7 +935,7 @@ function openFair() {
   $('#fair-close').onclick = closeSheet;
 }
 
-function newGame() { fairFix(); T.stats = {}; T.seats.forEach(s => T.stats[s.id] = [0, 0, 0, 0, 0, 0, 0, 0]); hf = {}; hfN = 0; startGame(T, S); beginDeal(false); trackHandStart(); }
+function newGame() { fairFix(); T.stats = {}; T.seats.forEach(s => stRow(s.id)); hf = {}; hfN = 0; startGame(T, S); beginDeal(false); trackHandStart(); }
 // Bob shuffles and deals on screen before any action is allowed
 // slower, dealer-like pace: heads-up slowest, full tables a little quicker so they don't drag
 function dealIv(n) { return n <= 3 ? 330 : n <= 6 ? 260 : 200; }
@@ -926,17 +944,24 @@ function dealMs(n) { return SHUFFLE_MS + n * 2 * dealIv(n) + 900; }
 function beginDeal(lvUp) { const H = T.hand; H.ph0 = H.ph; H.ph = 'deal'; H.lvUp = lvUp ? 1 : 0; H.dm = dealMs(T.seats.filter(s => !s.o).length); }
 function trackHandStart() {
   const H = T.hand; if (!T.stats || !H) return;
-  T.seats.forEach((s, i) => { if (H.start[i] > 0) (T.stats[s.id] = T.stats[s.id] || [0, 0, 0, 0, 0, 0, 0, 0])[0]++; });
+  T.seats.forEach((s, i) => { if (H.start[i] > 0) stRow(s.id)[0]++; });
 }
 function doAct(i, a, x) {
-  const H = T.hand, st0 = H.st, cur0 = H.cur;
+  const H = T.hand, st0 = H.st, cur0 = H.cur, bet0 = H.bets[i];
   const ok = act(T, S, i, a, x);
   if (ok && T.stats) {
     if (hfN !== H.n) { hf = {}; hfN = H.n; }
-    const id = T.seats[i].id, f = hf[id] = hf[id] || {}, r = T.stats[id] = T.stats[id] || [0, 0, 0, 0, 0, 0, 0, 0], L = H.last;
+    const id = T.seats[i].id, f = hf[id] = hf[id] || {}, r = stRow(id), L = H.last;
+    const facing = cur0 > bet0, raised = H.cur > cur0, bb = H.bl ? H.bl[1] : 0;
     if (st0 === 0 && ['call', 'bet', 'raise', 'allin'].includes(L.a) && !f.vp) { f.vp = 1; r[1]++; }
-    if (st0 === 0 && H.cur > cur0 && !f.pf) { f.pf = 1; r[2]++; }
+    if (st0 === 0 && raised && !f.pf) { f.pf = 1; r[2]++; }
     if (L.a === 'allin' && !f.ai) { f.ai = 1; r[7]++; }
+    if (st0 === 0 && facing && cur0 > bb && !f.c3) { f.c3 = 1; r[15]++; if (raised) r[8]++; }           // re-raise chances / re-raises
+    if (st0 > 0) {
+      if (raised) r[9]++; else if (facing && (L.a === 'call' || L.a === 'allin')) r[10]++;            // aggression after the flop
+      if (facing) { r[11]++; if (L.a === 'fold') r[12]++; }                                             // folds when bet into
+      if (st0 === 3 && raised) f.rv = 1;                                                                // bet or raised the river
+    }
   }
   return ok;
 }
@@ -946,9 +971,14 @@ function trackHandEnd(H) {
   for (const r of H.res) { const share = Math.floor(r.amt / r.w.length); for (const i of r.w) won[i] = (won[i] || 0) + share; }
   T.seats.forEach((s, i) => {
     if (!(H.start[i] > 0)) return;
-    const r = T.stats[s.id] = T.stats[s.id] || [0, 0, 0, 0, 0, 0, 0, 0];
+    const r = stRow(s.id);
     if (won[i]) { r[3]++; r[6] = Math.max(r[6], won[i]); }
     if ((H.shown && H.shown[i] && !H.fold[i]) || (H.muck && H.muck.includes(i))) { r[4]++; if (won[i]) r[5]++; }
+    if (H.shown && H.shown[i] && !H.fold[i] && H.board.length === 5) {
+      const cat = Math.floor(eval7(H.shown[i].concat(H.board)).score / P5), f = hfN === H.n ? hf[s.id] || {} : {};
+      if (cat >= 2) r[13]++;                                // showed two pair or better
+      if (f.rv && !won[i] && cat <= 1) r[14]++;             // bet the river, showed a weak hand and lost
+    }
   });
 }
 let timer = null, timerSig = '';
@@ -1370,10 +1400,10 @@ function bobTalk(T0, H) {
 }
 function runDealAnim(T0, H) {
   const fly = $('#fly'); fly.innerHTML = '';
-  const deck = document.createElement('div'); deck.className = 'deck shuffling';
+  const deck = document.createElement('div'); deck.className = 'deck'; // the deck sits still in front of Bob (Mahen, 30 Nov)
   deck.innerHTML = '<div class="card back"></div><div class="card back"></div><div class="card back"></div>';
   fly.appendChild(deck);
-  beep(300, 0.05, 0.03); setTimeout(() => beep(320, 0.05, 0.03), 200); setTimeout(() => beep(300, 0.05, 0.03), 400);
+  [0, 260, 520, 780].forEach(t => setTimeout(() => swoosh(0.16, 0.05, 5000, 1800), t)); // quiet riffle while Bob shuffles
   const n = T0.seats.length, me = mySeat(), base = me >= 0 ? me : 0;
   const order = []; for (let k = 0; k < n; k++) { const i = (H.sb + k) % n; if (!T0.seats[i].o) order.push(i); }
   setTimeout(() => {
@@ -1386,7 +1416,7 @@ function runDealAnim(T0, H) {
         const c = document.createElement('div'); c.className = 'card back flyc'; fly.appendChild(c);
         const p = seatPos((i - base + n) % n, n);
         requestAnimationFrame(() => requestAnimationFrame(() => { c.style.left = (p.x + (r ? 3 : -3)) + '%'; c.style.top = (p.y - 7) + '%'; c.style.transform = `translate(-50%,-50%) rotate(${r ? 8 : -8}deg) scale(.8)`; }));
-        beep(1500, 0.025, 0.015);
+        swoosh(0.22, 0.12);
       }, k++ * dealIv(order.length));
     }
   }, SHUFFLE_MS);
@@ -1481,13 +1511,27 @@ function styleOf(T0, s) {
   const loose = v > 0.32, aggr = p / Math.max(v, 0.01) > 0.55;
   return (loose ? 'Loose' : 'Tight') + '-' + (aggr ? 'Aggressive' : 'Passive') + (loose && !aggr ? ' · calling station?' : !loose && aggr ? ' · solid' : loose && aggr ? ' · maniac?' : ' · rock');
 }
+// private profile: only ever shown to the player themself (Mahen, 30 Nov)
+function profileOf(T0, s) {
+  const r = ((T0.stats && T0.stats[s.id]) || []).slice(); while (r.length < 16) r.push(0);
+  if (r[0] < 10) return { label: 'Your playing style', text: `Play ${10 - r[0]} more hand${10 - r[0] === 1 ? '' : 's'} and KingKER will describe your style.`, traits: [] };
+  const label = styleOf(T0, s), t = [], pc = x => Math.round(x * 100) + '%';
+  t.push(`you play ${pc(r[1] / r[0])} of hands and raise before the flop with ${pc(r[2] / r[0])}`);
+  if (r[15] >= 3) { const q = r[8] / r[15]; t.push(q >= 0.3 ? 'you re-raise often before the flop' : q <= 0.08 ? 'you rarely re-raise before the flop' : 'you re-raise now and then before the flop'); }
+  if (r[9] + r[10] >= 5) { const af = r[9] / Math.max(r[10], 1); t.push(af >= 2 ? 'you bet and raise hard after the flop' : af < 1 ? 'you mostly call after the flop' : 'you mix betting and calling after the flop'); }
+  if (r[11] >= 5) { const fq = r[12] / r[11]; if (fq >= 0.6) t.push('you fold often when someone bets into you'); else if (fq <= 0.3) t.push('you rarely fold when someone bets'); }
+  if (r[4] >= 3 && r[13] / r[4] >= 0.6) t.push('when you show down, it\'s usually a strong hand');
+  if (r[14] > 0) t.push(`caught bluffing ${r[14] === 1 ? 'once' : r[14] + ' times'}`);
+  return { label, text: t.join(', ').replace(/^./, c => c.toUpperCase()) + '.', traits: t };
+}
 function openPlayerStats(id) {
   const T0 = view.T; if (!T0 || T0.status === 'lobby') return;
   const s = T0.seats.find(x => x.id === id); if (!s) return;
   const st = statRow(s, T0);
   const box = (k, v) => `<div style="background:var(--panel2);border-radius:12px;padding:10px;text-align:center"><div style="font-size:20px;font-weight:800">${v}</div><div class="note">${k}</div></div>`;
   openSheet('pstat', `<div style="display:flex;align-items:center;gap:12px;margin-bottom:14px"><div class="av" style="width:48px;height:48px;background:${avColor(s.id)}">${s.b ? '🤖' : esc(initials(s.n))}</div>
-    <div><h2 style="margin:0">${esc(s.n)}</h2><div class="note">${esc(styleOf(T0, s))}</div></div></div>
+    <div><h2 style="margin:0">${esc(s.n)}</h2>${s.id === myId ? `<div class="note">${esc(profileOf(T0, s).label)} · <span style="opacity:.8">only you see this</span></div>` : ''}</div></div>
+    ${s.id === myId ? `<div class="fairbox" style="margin:0 0 12px"><b>🧠 Your style</b><div class="note" style="margin-top:4px">${esc(profileOf(T0, s).text)}</div></div>` : ''}
     <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
       ${box('Hands', st.h)}${box('VPIP', st.vpip)}${box('PFR', st.pfr)}
       ${box('Hands won', st.won + ' <small class="note">' + st.wr + '</small>')}${box('Won at showdown', st.wsd)}${box('Biggest pot', money(st.big, T0))}
